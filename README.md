@@ -1,6 +1,9 @@
 # 神形情兼具的自主交互数字人 · 前端
 
-数字人前端（虚幻引擎 UE 5.8）的接口和说明文档。大脑通过这里的接口控制数字人的表情、说话和动作；环境怎么配、数字人的控制原理、VR 的接入方案也在这里。
+数字人前端的仓库，里面有两样东西：
+
+- **虚幻引擎工程**（Unreal Engine 5.8.4）：数字人本体、舞台，以及让大脑控制她的接口实现。克隆下来用引擎打开就能运行。
+- **文档**：环境怎么配、大脑怎么发命令、数字人是怎么被控制的、VR 和混合现实怎么接。
 
 | 你是 | 看这篇 |
 |---|---|
@@ -16,15 +19,36 @@
 - 数字人是引擎的 MetaHuman，已经做好并站在一个简单舞台上面向相机。
 - **六种情绪表情可以由程序切换**：待机、开心、悲伤、恐惧、惊讶、愤怒。表情切换目前是“硬切”，没有淡入淡出，也没有强度。
 - 控制接口已经定好（版本 0.1.0）。情绪这一组现在就能调用；说话和动作两组是**空接口**，可以调用，但会返回“未实现”。
-- VR 头显以 **PICO** 为主，Quest 备用。VR 还没开始接。
+- VR / 混合现实还没开始接。**混合现实是硬性要求**：数字人要出现在真实的房间里。手上的头显是 PICO 和 Quest，以 PICO 为主；哪一台能在“电脑渲染 + 串流”的方式下做透视，要在真机上验证后才能确定，见 [VR 接入方案](docs/03-VR接入方案.md)。
 
 ![六种情绪](docs/img/metahuman_expression_check.jpg)
 
-## 大脑组怎么开始
+## 仓库里有什么
 
-1. 按[环境配置指南](docs/04-环境配置.md)在自己的电脑上跑起来：装引擎、拿工程、打开、运行。
-2. 读[数字人控制接口](docs/01-数字人控制接口.md)，照里面的例子调用。
-3. 三分钟验证一下（编辑器开着工程并处于“播放”或“模拟”状态时，在仓库目录里运行）：
+| 路径 | 是什么 |
+|---|---|
+| `DigitalHuman.uproject` | 工程文件，双击它就是打开工程 |
+| `Content/Maps/` | 舞台关卡 |
+| `Content/MetaHumans/`、`Content/Characters/` | 做好的数字人。体积都在这里，约 540 MB |
+| `Content/Python/` | 控制数字人的脚本。`digital_human_api.py` 就是接口的实现 |
+| `Plugins/UnrealMCPToolkit/` | 让外部程序能调用接口的插件，工程已经配好自动启动 |
+| `Config/` | 工程设置 |
+| `docs/` | 上面这些文档，以及调用接口的示例客户端 |
+
+## 三分钟上手
+
+每一步应该看到什么，见[环境配置指南](docs/04-环境配置.md)。
+
+1. 装 Unreal Engine **5.8.4**。
+2. 克隆本仓库：
+
+   ```
+   git clone https://github.com/zangyegui/digital-human.git
+   ```
+
+   工程里有一个 115 MB 的文件是用 Git LFS 存的。Git for Windows 和 GitHub Desktop 都自带，不用另外装。
+3. 双击克隆目录里的 `DigitalHuman.uproject`，等第一次打开的着色器编译完成。
+4. 点工具栏的“模拟”，然后在仓库目录里运行：
 
    ```
    python docs/brain_client_stage1.py
@@ -48,4 +72,14 @@
 1. 表情加强度、淡入淡出。
 2. 说话和口型。
 3. 肢体动作和走动。
-4. 接 VR（见 [VR 接入方案](docs/03-VR接入方案.md)）。
+4. 接 VR 和混合现实（见 [VR 接入方案](docs/03-VR接入方案.md)）。
+
+另有一件事**越早做越好**，它不依赖上面的进度：在真实的头显上验证混合现实能不能做（[VR 接入方案](docs/03-VR接入方案.md)的 V0）。结果决定最后用哪台头显。
+
+## 授权与声明
+
+- 工程里的数字人由 MetaHuman Creator 生成。按 Epic 的规定，这些角色和素材只能配合虚幻引擎使用，使用它们要遵守 [Unreal Engine 许可协议](https://www.unrealengine.com/eula)。
+- Unreal® is a trademark or registered trademark of Epic Games, Inc. in the United States of America and elsewhere.
+- Unreal® Engine, Copyright 1998 – 2026, Epic Games, Inc. All rights reserved.
+- 本项目与 Epic Games 没有关联，也没有得到它的认可或支持。
+- `Plugins/UnrealMCPToolkit` 是第三方插件，作者 Timur Ragimkhanov，采用 MIT 协议，版权归作者。协议全文在插件目录的 `LICENSE` 文件里。
