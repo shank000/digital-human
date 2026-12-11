@@ -1,5 +1,16 @@
 * text=auto
 *.md text eol=lf
 *.py text eol=lf
+
+# Unreal assets, compiled code and images are binary: never touch their line endings
+*.uasset binary
+*.umap binary
+*.dll binary
+*.pdb binary
+*.pyc binary
 *.jpg binary
 *.png binary
+
+# The character source asset is larger than GitHub's 100 MB limit for normal files,
+# so every character source asset goes through Git LFS
+Content/Characters/MetaHumans/*.uasset filter=lfs diff=lfs merge=lfs -text

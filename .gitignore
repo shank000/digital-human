@@ -1,20 +1,37 @@
-# OS / editor clutter
-Thumbs.db
-Desktop.ini
-.DS_Store
-
-# Python
-__pycache__/
-*.pyc
-
-# Unreal Engine (for when project files are added)
+# ---- Unreal Engine: regenerated on every open / build / package; never commit
 Binaries/
 DerivedDataCache/
 Intermediate/
 Saved/
 Build/
+
+# Binaries and intermediates compiled from plugin sources are not tracked ...
+Plugins/*/Binaries/*
+Plugins/*/Intermediate/
+# ... except binary-only plugins, which must be committed or they cannot load
+!Plugins/UnrealMCPToolkit/Binaries/**
+
+# IDE / toolchain
+.vs/
+.vscode/
+.idea/
 *.sln
 *.suo
+*.sln.dotsettings.json
 *.opensdf
 *.sdf
 *.VC.db
+*.VC.opendb
+*.pdb
+
+# Per-developer scratch content (the folder is named after the Windows account)
+Content/Developers/
+
+# Python
+__pycache__/
+*.pyc
+
+# OS junk
+Thumbs.db
+Desktop.ini
+.DS_Store
