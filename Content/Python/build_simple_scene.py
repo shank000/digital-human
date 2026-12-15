@@ -14,11 +14,13 @@ Layout: the digital human stands at the origin facing -Y, towards the camera.
 import unreal
 
 import digital_human_config
+import vr_setup
 
 LEVEL = "/Game/Maps/L_DigitalHuman"
 STAGE = "Stage"
 PLACEHOLDER = "Placeholder"
 METAHUMAN_BLUEPRINT = digital_human_config.CHARACTER_BLUEPRINT
+PLAYER_START = vr_setup.PLAYER_START   # on the floor, in front of her
 
 HEAD = unreal.Vector(0.0, 0.0, 162.0)
 CAMERA_LOCATION = unreal.Vector(0.0, -175.0, 158.0)
@@ -143,12 +145,18 @@ for name in ("auto_exposure_min_brightness", "auto_exposure_max_brightness"):
 post.set_editor_property("settings", settings)
 
 # ------------------------------------------------------------------ camera and player start
+# Play is seen through the VR pawn's camera (vr_setup.py), which sits at the player start. The
+# portrait camera stays only as a reference for the editor viewport.
 camera = spawn(unreal.CineCameraActor, CAMERA_LOCATION, "BP_PortraitCamera", STAGE, CAMERA_ROTATION)
 camera.camera_component.set_editor_property("current_focal_length", 50.0)
-# Play starts looking through this camera instead of through a free-flying default pawn.
-camera.set_editor_property("auto_activate_for_player", unreal.AutoReceiveInput.PLAYER0)
+camera.set_editor_property("auto_activate_for_player", unreal.AutoReceiveInput.DISABLED)
 
-start = spawn(unreal.PlayerStart, unreal.Vector(0, -230, 92), "BP_PlayerStart", STAGE, CAMERA_ROTATION)
+# On the floor, so that in VR the player's feet are on the ground; without a headset the pawn's
+# camera is at CAMERA_LOCATION, looking the same way.
+start = spawn(unreal.PlayerStart, PLAYER_START, "BP_PlayerStart", STAGE, CAMERA_ROTATION)
+
+if unreal.EditorAssetLibrary.does_asset_exist(vr_setup.GAME_MODE):
+    vr_setup.apply_to_level(unreal.load_asset(vr_setup.GAME_MODE))
 
 # ------------------------------------------------------------------ placeholder mannequin (176 cm)
 # Only until a MetaHuman has been assembled; after that the real character owns this spot.
