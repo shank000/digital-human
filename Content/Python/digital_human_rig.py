@@ -27,6 +27,7 @@ DIRECTION = unreal.ControlRigComponentMapDirection
 _rest = {}        # part -> {control: local transform at rest}, filled when the rig is attached
 _attached = {}    # the parts whose rest pose and post-process were set up in this session
 _components = {}  # part -> the rig component we added last
+_aim_axes = {}     # part -> {control: the direction, in the control's own frame, that an aim follows}
 
 
 # ------------------------------------------------------------------ finding things
@@ -113,6 +114,11 @@ def attach(part="body"):
             target.set_override_post_process_anim_bp(unreal.load_asset(BODY_POSTPROCESS).generated_class(), False)
         _rest[part] = {str(n): comp.get_control_transform(str(n), SPACE.LOCAL_SPACE)
                        for n in comp.get_element_names(unreal.RigElementType.CONTROL)}
+        comp.update(0.0)  # work the rest pose out into the bones before measuring them
+        # What this measures is only a first estimate for the limbs below the shoulder: right after
+        # the rig is attached it is 20 to 45 degrees out (why is not clear). Every aim is corrected
+        # against the real bones afterwards (_refine), so nothing depends on it being exact.
+        _aim_axes[part] = _calibrate(part, comp)
         _attached[part] = world
     return len(comp.get_editor_property("mapped_elements"))
 
@@ -129,10 +135,17 @@ def detach(part="body"):
     _components.pop(part, None)
     _attached.pop(part, None)
     _rest.pop(part, None)
+    _aim_axes.pop(part, None)
 
 
 def is_attached(part="body"):
     return rig_component(part) is not None
+
+
+def is_ready(part="body"):
+    """True when the rig is attached and this file knows its rest pose (false right after the file
+    was reloaded while the rig was already attached: attach it again to get a clean state)."""
+    return part in _attached and rig_component(part) is not None
 
 
 # ------------------------------------------------------------------ controls
@@ -149,7 +162,8 @@ def controls(part="body"):
 
 
 def get_control(part, name, space="local"):
-    """{"rotation": [pitch, yaw, roll], "position": [x, y, z], "value": float} of one control."""
+    """{"rotation": [pitch, yaw, roll], "position": [x, y, z], "value": float, "direction": [x, y, z]}
+    of one control. direction is where the bone points (the way a limb goes), in character space."""
     comp = rig_component(part)
     if comp is None:
         raise RuntimeError("the {} rig is not attached".format(part))
@@ -158,8 +172,21 @@ def get_control(part, name, space="local"):
         value = comp.get_control_float(name)
     except Exception:
         value = 0.0
-    return {"rotation": [round(v, 2) for v in _pyr(transform.rotation.rotator())],
-            "position": [round(v, 2) for v in transform.translation.to_tuple()], "value": value}
+    rotation, position = transform.rotation, transform.translation
+    if space == "character":
+        rotation = unreal.Quat(*_rotation_to_character(rotation))
+        position = to_character(position)
+    else:
+        position = (position.x, position.y, position.z)
+    if name in LIMB_BONES and part == "body":
+        comp.update(0.0)
+        pointing = _joint_line(comp, name)  # measured on the bones: the axes are only an estimate
+    else:
+        _, axis = _frame(comp, part, name)
+        pointing = _q_rotate(_q(transform.rotation), axis)
+    return {"rotation": [round(v, 2) for v in _pyr(rotation.rotator())],
+            "position": [round(v, 2) for v in position], "value": value,
+            "direction": [round(v, 2) for v in to_character(pointing)]}
 
 
 def set_control(part, name, rotation=None, position=None, value=None, space="local"):
@@ -177,9 +204,10 @@ def set_control(part, name, rotation=None, position=None, value=None, space="loc
         return
     current = comp.get_control_transform(name, _space(space))
     if position is not None:
-        current.translation = unreal.Vector(*position)
+        current.translation = unreal.Vector(*(_to_rig(position) if space == "character" else position))
     if rotation is not None:
-        current.rotation = unreal.Rotator(pitch=rotation[0], yaw=rotation[1], roll=rotation[2]).quaternion()
+        wanted = unreal.Rotator(pitch=rotation[0], yaw=rotation[1], roll=rotation[2]).quaternion()
+        current.rotation = unreal.Quat(*_rotation_from_character(wanted)) if space == "character" else wanted
     comp.set_control_transform(name, current, _space(space))
 
 
@@ -208,13 +236,13 @@ def turn(part, name, axis, angle, degrees=True):
 def aim(part, name, direction, roll=0.0):
     """Turns a control so its bone points along a direction given in character space."""
     comp = _attached_rig(part)
-    current = comp.get_control_transform(name, SPACE.RIG_SPACE)
-    pointing = _q_rotate(_q(current.rotation), (1.0, 0.0, 0.0))
+    current, axis = _frame(comp, part, name)
     target = _unit(_to_rig(direction))
-    delta = _q_between(pointing, target)
+    delta = _q_between(_q_rotate(current, axis), target)
     if roll:
         delta = _q_mul(_q_axis(target, math.radians(roll)), delta)
     _apply_world_delta(part, comp, name, delta)
+    _refine(part, comp, [(name, direction)])
 
 
 def _attached_rig(part):
@@ -224,13 +252,75 @@ def _attached_rig(part):
     return comp
 
 
-def _apply_world_delta(part, comp, name, delta):
-    """Turns a rotation of the character's space into the control's own local space and sets it."""
-    local = comp.get_control_transform(name, SPACE.LOCAL_SPACE)
+# The rig marks the controls of her right side with a negative X scale, and their bones point down
+# their own -X. A limb is aimed along the line from its joint to the next joint (the hand: to the tip
+# of the middle finger), which is up to 50 degrees away from the bone's own axis on this skeleton.
+LIMBS = ("upperarm_{}_fk_ctrl", "lowerarm_{}_fk_ctrl", "hand_{}_fk_ctrl")
+LIMB_JOINTS = ("upperarm_{}", "lowerarm_{}", "hand_{}", "middle_03_{}")
+LIMB_BONES = {control.format(side): (start.format(side), end.format(side))
+              for side in ("l", "r") for control, start, end in zip(LIMBS, LIMB_JOINTS, LIMB_JOINTS[1:])}
+
+
+def _calibrate(part, comp):
+    """For every control: the unit vector, in the control's own frame, that an aim follows.
+    Call it while the rig is in its rest pose (the controls' values having just been written)."""
+    axes = {}
+    for element in comp.get_element_names(unreal.RigElementType.CONTROL):
+        world = comp.get_control_transform(element, SPACE.RIG_SPACE)
+        axes[str(element)] = (-1.0, 0.0, 0.0) if world.scale3d.x < 0.0 else (1.0, 0.0, 0.0)
+    if part == "body":
+        for side in ("l", "r"):
+            controls = [name.format(side) for name in LIMBS]
+            joints = [_position(comp.get_bone_transform(name.format(side), SPACE.RIG_SPACE)) for name in LIMB_JOINTS]
+            for control, start, end in zip(controls, joints, joints[1:]):
+                rotation = _q(comp.get_control_transform(control, SPACE.RIG_SPACE).rotation)
+                axes[control] = _q_rotate(_q_conj(rotation), _unit(tuple(b - a for a, b in zip(start, end))))
+    return axes
+
+
+def _position(transform):
+    t = transform.translation
+    return (t.x, t.y, t.z)
+
+
+def _frame(comp, part, name):
+    """(global rotation of the control, the direction an aim follows, in the control's own frame)."""
     world = comp.get_control_transform(name, SPACE.RIG_SPACE)
-    frame = _q_mul(_q(world.rotation), _q_conj(_q(local.rotation)))
-    local_delta = _q_mul(_q_mul(_q_conj(frame), delta), frame)
-    set_control(part, name, rotation=_q_to_rotator(_q_mul(local_delta, _q(local.rotation))))
+    default = (-1.0, 0.0, 0.0) if world.scale3d.x < 0.0 else (1.0, 0.0, 0.0)
+    return _q(world.rotation), _aim_axes.get(part, {}).get(name, default)
+
+
+def _apply_world_delta(part, comp, name, delta):
+    """Turns the control by a rotation of the character's space. The rig itself works out what that
+    means for the control's rotation relative to its parent: on the mirrored right side that is not
+    something to work out with plain rotation maths."""
+    world = comp.get_control_transform(name, SPACE.RIG_SPACE)
+    world.rotation = unreal.Quat(*_q_mul(delta, _q(world.rotation)))
+    comp.set_control_transform(name, world, SPACE.RIG_SPACE)
+
+
+def _joint_line(comp, name):
+    """Where the limb of a control points now: unit vector from its joint to the next one, rig space."""
+    start, end = LIMB_BONES[name]
+    a = _position(comp.get_bone_transform(start, SPACE.RIG_SPACE))
+    b = _position(comp.get_bone_transform(end, SPACE.RIG_SPACE))
+    return _unit(tuple(y - x for x, y in zip(a, b)))
+
+
+def _refine(part, comp, aims):
+    """Makes aims exact: runs the rig, looks where each limb bone really points, and turns the control
+    by whatever is left (parents before children, because turning one carries the next)."""
+    for name, direction in aims:
+        if name not in LIMB_BONES:
+            continue
+        target = _unit(_to_rig(direction))
+        comp.update(0.0)
+        for _ in range(3):
+            error = _q_between(_joint_line(comp, name), target)
+            if _q_angle(error) < 0.5:
+                break
+            _apply_world_delta(part, comp, name, error)
+            comp.update(0.0)
 
 
 # quaternions as (x, y, z, w) tuples: plain maths, so nothing depends on engine API details
@@ -273,6 +363,11 @@ def _q_between(a, b):
     return _q_axis(_unit(axis), math.acos(max(-1.0, min(1.0, d))))
 
 
+def _q_angle(q):
+    """How far a quaternion turns, in degrees."""
+    return math.degrees(2.0 * math.acos(min(1.0, abs(q[3]))))
+
+
 def _q_slerp(a, b, alpha):
     d = sum(x * y for x, y in zip(a, b))
     if d < 0.0:
@@ -286,11 +381,6 @@ def _q_slerp(a, b, alpha):
     return tuple(x * wa + y * wb for x, y in zip(a, b))
 
 
-def _q_to_rotator(q):
-    """Quaternion -> (pitch, yaw, roll) in degrees, through the engine's own conversion."""
-    return _pyr(unreal.Quat(q[0], q[1], q[2], q[3]).rotator())
-
-
 def _pyr(rotator):
     """(pitch, yaw, roll). Rotator.to_tuple() is (roll, pitch, yaw), which is easy to mix up."""
     return (rotator.pitch, rotator.yaw, rotator.roll)
@@ -301,21 +391,37 @@ def _unit(v):
     return tuple(c / length for c in v)
 
 
+# Character space (+X forward, +Y right hand, +Z up) is rig space turned -90 degrees around Z, so
+# turning by that angle takes a rotation from rig space to character space.
+_CHAR_FROM_RIG = _q_axis((0.0, 0.0, 1.0), math.radians(-90.0))
+
+
 # ------------------------------------------------------------------ character space
 
 def _space(name):
     return SPACE.RIG_SPACE if name == "character" else SPACE.LOCAL_SPACE
 
 
+# Measured on the character: in the rig's own space (RIG_SPACE, which has the actor's axes) she looks
+# down +Y and her right hand is at -X.
 def _to_rig(vector):
-    """Character space -> rig space. The rig lives in the character's own component space, where she
-    looks down -Y and her right hand is at -X."""
-    return (-vector[1], -vector[0], vector[2])
+    """Character space -> rig space."""
+    return (-vector[1], vector[0], vector[2])
 
 
 def to_character(location):
-    """A position in rig space -> character space (centimetres from her root, on the floor)."""
-    return [-location.y, -location.x, location.z]
+    """A vector in rig space -> character space (positions: centimetres from her root, on the floor)."""
+    x, y, z = (location.x, location.y, location.z) if hasattr(location, "x") else location
+    return [y, -x, z]
+
+
+def _rotation_to_character(quat):
+    """A rotation given in rig space -> the same rotation in character space."""
+    return _q_mul(_CHAR_FROM_RIG, _q(quat))
+
+
+def _rotation_from_character(quat):
+    return _q_mul(_q_conj(_CHAR_FROM_RIG), _q(quat))
 
 
 def bone(part, name):
@@ -325,9 +431,10 @@ def bone(part, name):
         raise RuntimeError("the character only moves while Play or Simulate is running")
     component = mesh(part)
     transform = component.get_socket_transform(name) if component.does_socket_exist(name) else component.get_bone_transform(name)
-    local = actor.get_actor_transform().inverse() * transform
-    return {"position": [round(v, 1) for v in to_character(local.translation)],
-            "rotation": [round(v, 1) for v in _pyr(local.rotation.rotator())]}
+    local = actor.get_actor_transform().inverse()  # Transform * Transform does not work from Python
+    rotation = unreal.Quat(*_rotation_to_character(local.transform_rotation(transform.rotation.rotator()).quaternion()))
+    return {"position": [round(v, 1) for v in to_character(local.transform_location(transform.translation))],
+            "rotation": [round(v, 1) for v in _pyr(rotation.rotator())]}
 
 
 def skeleton(part="body", prefix=None):
@@ -357,13 +464,20 @@ PARENT = {"neck_01_ctrl": "chest_ctrl", "lowerarm_l_fk_ctrl": "upperarm_l_fk_ctr
 REST = (0.0, 0.0, 0.0, 1.0)
 
 # A gesture is a list of (seconds, pose). A pose maps controls to an operation relative to the stance:
-#   ("aim", (x, y, z))              point the bone along this direction (character space)
+#   ("aim", (x, y, z))              point the limb along this direction (character space)
 #   ("aim", (x, y, z), roll)        ... and twist it roll degrees around that direction
 #   ("turn", "x" | "y" | "z", angle)  rotate it angle degrees around a character-space axis
+#   ("local", "x" | "y" | "z", angle)  rotate it angle degrees around one of its own axes (finger joints)
 # Controls a pose does not mention go back to the stance, so the last empty pose is the way home.
 WAVE_TOP = {"upperarm_r_fk_ctrl": ("aim", (0.15, 0.6, 0.78)),
             "lowerarm_r_fk_ctrl": ("aim", (0.05, 0.15, 0.99)),
-            "hand_r_fk_ctrl": ("aim", (0.0, 0.1, 1.0))}
+            "hand_r_fk_ctrl": ("aim", (0.0, 0.1, 1.0), -100)}   # palm to the front
+WAVE_OUT = dict(WAVE_TOP, hand_r_fk_ctrl=("aim", (0.0, 0.35, 0.94), -120))   # the hand leans out
+WAVE_IN = dict(WAVE_TOP, hand_r_fk_ctrl=("aim", (0.0, -0.2, 0.98), -80))     # ... and back over her head
+# Offering a handshake: arm forward at chest height, palm facing her left, thumb up.
+OFFER_HAND = {"upperarm_r_fk_ctrl": ("aim", (0.82, 0.22, -0.53)),
+              "lowerarm_r_fk_ctrl": ("aim", (0.97, 0.0, 0.24)),
+              "hand_r_fk_ctrl": ("aim", (0.99, 0.0, 0.12), -30)}
 # The head control alone gives a stiff nod; moving the two neck joints with it looks natural.
 def head_turn(axis, angle):
     return {"neck_01_ctrl": ("turn", axis, angle * 0.3), "neck_02_ctrl": ("turn", axis, angle * 0.3),
@@ -372,29 +486,37 @@ GESTURES = {
     "nod": [(0.35, head_turn("y", 24)), (0.45, {})],
     "shake_head": [(0.3, head_turn("z", 22)), (0.3, head_turn("z", -22)),
                    (0.3, head_turn("z", 22)), (0.4, {})],
-    "wave": [(0.45, WAVE_TOP),
-             (0.3, dict(WAVE_TOP, hand_r_fk_ctrl=("aim", (0.0, 0.1, 1.0), 30))),
-             (0.3, dict(WAVE_TOP, hand_r_fk_ctrl=("aim", (0.0, 0.1, 1.0), -30))),
-             (0.3, dict(WAVE_TOP, hand_r_fk_ctrl=("aim", (0.0, 0.1, 1.0), 30))),
-             (0.3, dict(WAVE_TOP, hand_r_fk_ctrl=("aim", (0.0, 0.1, 1.0), -30))),
-             (0.5, {})],
-    "offer_hand": [(0.5, {"upperarm_r_fk_ctrl": ("aim", (0.75, 0.2, -0.63)),
-                          "lowerarm_r_fk_ctrl": ("aim", (0.96, 0.05, 0.28)),
-                          "hand_r_fk_ctrl": ("aim", (0.99, 0.0, 0.12), 70)}),
-                   (1.0, {})],
+    "wave": [(0.45, WAVE_TOP), (0.3, WAVE_OUT), (0.3, WAVE_IN), (0.3, WAVE_OUT), (0.3, WAVE_IN), (0.5, {})],
+    "offer_hand": [(0.5, OFFER_HAND), (1.0, {})],
 }
+
+
+def finger_folds(folds, side="r"):
+    """("local", ...) operations for the joints of fingers: folds = {finger: (angle of joint 1, 2, 3)}."""
+    out = {}
+    for finger, angles in folds.items():
+        for joint, angle in zip(("_01", "_02", "_03"), angles):
+            if angle:
+                out["{}{}_{}_ctrl".format(finger, joint, side)] = ("local", "y", angle)
+    return out
+
+
+# A pointing hand: the index finger stays as it is, the other fingers fold (each joint of a finger
+# turns around its own pitch axis).
+POINTING_HAND = finger_folds({"middle": (-60, -60, -45), "ring": (-60, -60, -45),
+                              "pinky": (-60, -60, -45), "thumb": (-30, 0, 0)})
 
 
 def point_phases(direction, hold=0.8):
     """The phases of a "point" gesture toward a direction in character space."""
-    pose = {"upperarm_r_fk_ctrl": ("aim", direction), "lowerarm_r_fk_ctrl": ("aim", direction),
-            "hand_r_fk_ctrl": ("aim", direction)}
+    pose = dict(POINTING_HAND)
+    pose.update({"upperarm_r_fk_ctrl": ("aim", direction), "lowerarm_r_fk_ctrl": ("aim", direction),
+                 "hand_r_fk_ctrl": ("aim", direction)})
     return [(0.4, pose), (hold, {})]
 
 
 _action = None   # the gesture being played
 _idle = {"base": None, "phase": 0.0, "on": True}
-_on_finished = None  # set by the interface layer: called with the gesture name when one ends
 
 
 def stand(part="body"):
@@ -411,22 +533,21 @@ def apply_pose(ops, part="body"):
     """Puts the body straight into a pose (see GESTURES for how a pose is written), relative to the
     pose it is in right now."""
     comp = _attached_rig(part)
-    for name, rotation in _pose_locals(ops, _snapshot(part, list(ops))).items():
-        transform = comp.get_control_transform(name, SPACE.LOCAL_SPACE)
-        transform.rotation = unreal.Quat(*rotation)
-        comp.set_control_transform(name, transform, SPACE.LOCAL_SPACE)
-    comp.update(0.0)
+    snapshot = _snapshot(part, _ordered(ops))
+    _apply_globals(comp, ops, snapshot, part)
+    _set_locals(comp, ops, snapshot)
 
 
-def play_gesture(name, phases=None, speed=1.0):
-    """Plays a named gesture (or given phases). Returns how long it takes in seconds."""
+def play_gesture(name, phases=None, speed=1.0, on_finished=None):
+    """Plays a named gesture (or given phases). Returns how long it takes in seconds.
+    on_finished(name) is called when the gesture has run to its end."""
     global _action
     comp = _attached_rig("body")
     phases = phases if phases is not None else GESTURES[name]
     names = sorted({control for _, pose in phases for control in pose})
     phases = [(duration / speed, pose) for duration, pose in phases]
     _action = {"name": name, "phases": phases, "snapshot": _snapshot("body", names),
-               "index": 0, "elapsed": 0.0, "from": None, "to": None}
+               "index": 0, "elapsed": 0.0, "from": None, "to": None, "on_finished": on_finished}
     _enter_phase(comp)
     _ensure_ticking()
     return round(sum(duration for duration, _ in phases), 2)
@@ -447,44 +568,103 @@ def gesture():
 
 
 def _snapshot(part, names):
+    """{control: (local rotation, global rotation, aim direction)} as the controls are right now."""
     comp = _attached_rig(part)
-    return {name: (_q(comp.get_control_transform(name, SPACE.LOCAL_SPACE).rotation),
-                   _q(comp.get_control_transform(name, SPACE.RIG_SPACE).rotation)) for name in names}
+    out = {}
+    for name in names:
+        world, axis = _frame(comp, part, name)
+        out[name] = (_q(comp.get_control_transform(name, SPACE.LOCAL_SPACE).rotation), world, axis)
+    return out
 
 
-def _pose_locals(ops, snapshot):
-    """Local rotations that turn the snapshot pose into the pose the ops describe, worked out on paper
-    (the rig itself is not touched until the frames that animate towards it)."""
-    carried, out = {}, {}
-    pending = list(ops)
-    while pending:  # parents before children
+def _ordered(ops):
+    """The controls of a pose, parents before children."""
+    pending, out = list(ops), []
+    while pending:
         for name in list(pending):
-            if PARENT.get(name) in pending:
-                continue
-            pending.remove(name)
-            op = ops[name]
-            local, world = snapshot[name]
-            inherited = carried.get(PARENT.get(name), REST)
-            if op[0] == "aim":
-                target = _unit(_to_rig(op[1]))
-                delta = _q_between(_q_rotate(inherited, _q_rotate(world, (1.0, 0.0, 0.0))), target)
-                if len(op) > 2 and op[2]:
-                    delta = _q_mul(_q_axis(target, math.radians(op[2])), delta)
-            else:
-                axis = AXES.get(op[1]) if isinstance(op[1], str) else tuple(op[1])
-                delta = _q_axis(_unit(_to_rig(axis)), math.radians(op[2]))
-            carried[name] = _q_mul(delta, inherited)
-            frame = _q_mul(world, _q_conj(local))
-            out[name] = _q_mul(_q_mul(_q_mul(_q_conj(frame), carried[name]), frame), local)
+            if PARENT.get(name) not in pending:
+                pending.remove(name)
+                out.append(name)
+    return out
+
+
+def _pose_globals(ops, snapshot):
+    """The global rotation each control of the pose ends up with, worked out on paper from the
+    snapshot. Everything happens in the character's space, which is the same for both sides of the
+    body; how a global rotation splits into the control's own rotation is left to the rig (see
+    _set_globals). A control whose parent is turned too starts from where the parent's turn leaves it."""
+    carried, out = {}, {}
+    for name in _ordered(ops):
+        op = ops[name]
+        if op[0] == "local":
+            continue
+        _, world, axis = snapshot[name]
+        inherited = carried.get(PARENT.get(name), REST)
+        base = _q_mul(inherited, world)
+        if op[0] == "aim":
+            target = _unit(_to_rig(op[1]))
+            delta = _q_between(_q_rotate(base, axis), target)
+            if len(op) > 2 and op[2]:
+                delta = _q_mul(_q_axis(target, math.radians(op[2])), delta)
+        else:
+            axis = AXES.get(op[1]) if isinstance(op[1], str) else tuple(op[1])
+            delta = _q_axis(_unit(_to_rig(axis)), math.radians(op[2]))
+        carried[name] = _q_mul(delta, inherited)
+        out[name] = _q_mul(delta, base)
+    return out
+
+
+def _set_locals(comp, ops, snapshot):
+    """The ("local", axis, angle) operations: rotations around the control's own axes, relative to
+    the pose it is in right now. Returns {control: local rotation}."""
+    out = {}
+    for name in _ordered(ops):
+        if ops[name][0] == "local":
+            out[name] = _q_mul(snapshot[name][0], _q_axis(AXES[ops[name][1]], math.radians(ops[name][2])))
+            transform = comp.get_control_transform(name, SPACE.LOCAL_SPACE)
+            transform.rotation = unreal.Quat(*out[name])
+            comp.set_control_transform(name, transform, SPACE.LOCAL_SPACE)
+    return out
+
+
+def _set_globals(comp, targets):
+    """Gives controls global rotations (parents before children), letting the rig turn each one into
+    the control's own rotation. Returns {control: local rotation}."""
+    out = {}
+    for name, rotation in targets.items():
+        world = comp.get_control_transform(name, SPACE.RIG_SPACE)
+        world.rotation = unreal.Quat(*rotation)
+        comp.set_control_transform(name, world, SPACE.RIG_SPACE)
+        comp.update(0.0)  # the next control is placed relative to this one
+        out[name] = _q(comp.get_control_transform(name, SPACE.LOCAL_SPACE).rotation)
+    return out
+
+
+def _apply_globals(comp, ops, snapshot, part="body"):
+    """Sets a pose the way _pose_globals works it out, then makes every aim exact. Returns
+    {control: local rotation} for the controls that were set."""
+    out = _set_globals(comp, _pose_globals(ops, snapshot))
+    aims = [(name, ops[name][1]) for name in _ordered(ops) if ops[name][0] == "aim"]
+    _refine(part, comp, aims)
+    for name, _ in aims:
+        out[name] = _q(comp.get_control_transform(name, SPACE.LOCAL_SPACE).rotation)
     return out
 
 
 def _enter_phase(comp):
     _, ops = _action["phases"][_action["index"]]
-    targets = _pose_locals(ops, _action["snapshot"])
-    _action["from"] = {name: _q(comp.get_control_transform(name, SPACE.LOCAL_SPACE).rotation)
-                       for name in _action["snapshot"]}
-    _action["to"] = {name: targets.get(name, _action["snapshot"][name][0]) for name in _action["snapshot"]}
+    snapshot = _action["snapshot"]
+    # A phase starts from where the body is now (how the previous phase left it) and has to end in the
+    # pose the operations describe, which is always worked out from the stance.
+    _action["from"] = {name: _q(comp.get_control_transform(name, SPACE.LOCAL_SPACE).rotation) for name in snapshot}
+    _action["to"] = dict(_action["from"])
+    _action["to"].update(_apply_globals(comp, ops, snapshot))
+    _action["to"].update(_set_locals(comp, ops, snapshot))
+    for name in _action["from"]:  # back to where this phase starts until the frames move it on
+        transform = comp.get_control_transform(name, SPACE.LOCAL_SPACE)
+        transform.rotation = unreal.Quat(*_action["from"][name])
+        comp.set_control_transform(name, transform, SPACE.LOCAL_SPACE)
+    comp.update(0.0)
     _action["elapsed"] = 0.0
 
 
@@ -521,20 +701,20 @@ def _tick(delta):
             action["index"] += 1
             if action["index"] >= len(action["phases"]):
                 _action = None
-                if _on_finished is not None:
-                    _on_finished(action["name"])
+                if action["on_finished"] is not None:
+                    action["on_finished"](action["name"])
                 return
             _enter_phase(comp)
         return
     if _idle["on"] and _idle["base"] is not None and is_attached("body"):
         _idle["phase"] += delta
-        local, world = _idle["base"]["chest_ctrl"]
+        local = _idle["base"]["chest_ctrl"][0]
         breath = 0.8 + 0.8 * math.sin(_idle["phase"] * 1.6)  # slow lean, about 3.9 seconds a cycle
-        frame = _q_mul(world, _q_conj(local))
-        turn_by = _q_mul(_q_mul(_q_conj(frame), _q_axis(_unit(_to_rig(AXES["y"])), math.radians(breath))), frame)
         transform = comp.get_control_transform("chest_ctrl", SPACE.LOCAL_SPACE)
-        transform.rotation = unreal.Quat(*_q_mul(turn_by, local))
+        transform.rotation = unreal.Quat(*local)
         comp.set_control_transform("chest_ctrl", transform, SPACE.LOCAL_SPACE)
+        _apply_world_delta("body", comp, "chest_ctrl",
+                           _q_axis(_unit(_to_rig(AXES["y"])), math.radians(breath)))
 
 
 # ------------------------------------------------------------------ locomotion with animation clips
@@ -550,7 +730,6 @@ TURN_RATE = 220.0                           # degrees a second
 
 _clip = None            # the clip the body is playing, None while the rig drives it
 _moving = None          # {"target": (x, y) world, "yaw": degrees, "speed": cm/s} while walking or turning
-_on_move_finished = None  # set by the interface layer: called with True / False when a move ends
 
 
 def clip_mode(name="idle"):
@@ -572,8 +751,9 @@ def play_clip(name):
     _clip = name
 
 
-def walk_to(x, y, gait="walk", speed=None):
-    """Walks to a world position (centimetres). Returns an estimate of the time in seconds."""
+def walk_to(x, y, gait="walk", speed=None, on_finished=None):
+    """Walks to a world position (centimetres). Returns an estimate of the time in seconds.
+    on_finished(success) is called when the walk ends."""
     global _moving
     if gait not in GAIT_SPEED:
         raise ValueError("gait must be walk or run")
@@ -581,17 +761,18 @@ def walk_to(x, y, gait="walk", speed=None):
     actor = character()
     distance = math.hypot(x - actor.get_actor_location().x, y - actor.get_actor_location().y)
     speed = speed or GAIT_SPEED[gait]
-    _moving = {"target": (x, y), "yaw": None, "speed": float(speed)}
+    _moving = {"target": (x, y), "yaw": None, "speed": float(speed), "on_finished": on_finished}
     _ensure_ticking()
     return round(distance / float(speed) + 0.5, 2)
 
 
-def turn_to(actor_yaw):
-    """Turns in place to a world yaw in degrees (the character faces its own -Y). Returns the time."""
+def turn_to(actor_yaw, on_finished=None):
+    """Turns in place to a world yaw in degrees (the character faces its own +Y). Returns the time.
+    on_finished(success) is called when the turn ends."""
     global _moving
     clip_mode("idle")
     actor = character()
-    _moving = {"target": None, "yaw": float(actor_yaw), "speed": 0.0}
+    _moving = {"target": None, "yaw": float(actor_yaw), "speed": 0.0, "on_finished": on_finished}
     _ensure_ticking()
     return round(abs(_angle_diff(actor_yaw, actor.get_actor_rotation().yaw)) / TURN_RATE, 2)
 
@@ -619,14 +800,14 @@ def moving():
 
 
 def forward(actor_yaw):
-    """Unit vector the character faces for an actor yaw (she looks down her own -Y axis)."""
+    """Unit vector the character faces for an actor yaw (she looks down her own +Y axis)."""
     radians = math.radians(actor_yaw)
-    return math.sin(radians), -math.cos(radians)
+    return -math.sin(radians), math.cos(radians)
 
 
 def yaw_towards(dx, dy):
     """Actor yaw that makes her face the world direction (dx, dy)."""
-    return math.degrees(math.atan2(dx, -dy))
+    return math.degrees(math.atan2(-dx, dy))
 
 
 def _angle_diff(target, current):
@@ -662,9 +843,9 @@ def _tick_move(delta):
 
 def _finish_move(actor, x, y, yaw, success):
     global _moving
-    _moving = None
+    job, _moving = _moving, None
     actor.set_actor_location_and_rotation(
         unreal.Vector(x, y, actor.get_actor_location().z), unreal.Rotator(yaw=yaw), False, False)
     play_clip("idle")
-    if _on_move_finished is not None:
-        _on_move_finished(success)
+    if job["on_finished"] is not None:
+        job["on_finished"](success)

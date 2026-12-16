@@ -19,8 +19,9 @@ import unreal
 
 import digital_human_commands as face
 import digital_human_rig as rig
+import digital_human_speech as speech
 
-API_VERSION = "0.2.0"
+API_VERSION = "0.3.0"
 EMOTIONS = ("idle", "happy", "sad", "fear", "surprise", "anger")
 MODES = ("in_place", "interactive")
 ACTIONS = ("wave", "nod", "shake_head", "point", "offer_hand", "custom")
@@ -29,14 +30,14 @@ PARTS = ("body", "face")
 SPEECH_ENCODINGS = ("pcm_s16le",)
 COMMANDS = (
     "get_version", "get_state", "poll_events", "set_mode",
-    "set_emotion", "speak_start", "speak_audio", "speak_end",
+    "set_emotion", "speak_start", "speak_audio", "speak_end", "stop_speech",
     "play_action", "stop_action", "move_to", "stop_move", "turn_to", "face_target",
     "get_skeleton", "get_controls", "get_control", "set_control", "turn_control", "aim_control",
     "reset_controls", "stand",
 )
-IMPLEMENTED = set(COMMANDS) - {"speak_start", "speak_audio", "speak_end"}
+IMPLEMENTED = set(COMMANDS)
 
-_state = {"mode": "in_place", "emotion": None, "world": None, "action": None, "origin": None}
+_state = {"mode": "in_place", "emotion": None, "world": None, "action": None}
 _events = []
 
 
@@ -54,7 +55,7 @@ def _world():
     remembered about it (emotion, stage origin, running action) is dropped."""
     world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_game_world()
     if world != _state["world"]:
-        _state.update(world=world, emotion=None, origin=None, action=None)
+        _state.update(world=world, emotion=None, action=None)
     return world
 
 
@@ -87,17 +88,25 @@ def report(result):
 
 def _origin():
     """Where she stood and which way she faced when this running world started. Stage coordinates are
-    measured from here: +X is that facing, +Y her right hand, in centimetres."""
-    if _state["origin"] is None:
-        location = rig.character().get_actor_location()
-        _state["origin"] = (location.x, location.y, rig.character().get_actor_rotation().yaw)
-    return _state["origin"]
+    measured from here: +X is that facing, +Y her right hand, in centimetres.
+
+    Kept on the unreal module and keyed by the world, so it lives through a reload of these Python
+    files: otherwise wherever she happens to stand at the reload would become the new origin."""
+    world = _world()
+    remembered = getattr(unreal, "_digital_human_stage", None)
+    if remembered is not None and remembered[0] == world:
+        return remembered[1]
+    character = rig.character()
+    location = character.get_actor_location()
+    origin = (location.x, location.y, character.get_actor_rotation().yaw)
+    unreal._digital_human_stage = (world, origin)
+    return origin
 
 
 def _axes():
     """Her initial facing and right-hand directions as world unit vectors."""
     radians = math.radians(_origin()[2])
-    return (math.sin(radians), -math.cos(radians)), (-math.cos(radians), -math.sin(radians))
+    return rig.forward(_origin()[2]), (-math.cos(radians), -math.sin(radians))
 
 
 def _to_world(x, y):
@@ -116,7 +125,7 @@ def _to_stage(wx, wy):
 def _stage_yaw():
     """Which way she faces now, in stage degrees (0 = initial facing, positive towards her right)."""
     yaw = math.radians(rig.character().get_actor_rotation().yaw)
-    facing = (math.sin(yaw), -math.cos(yaw))
+    facing = rig.forward(rig.character().get_actor_rotation().yaw)
     (fx, fy), (rx, ry) = _axes()
     return round(math.degrees(math.atan2(facing[0] * rx + facing[1] * ry, facing[0] * fx + facing[1] * fy)), 1)
 
@@ -131,14 +140,14 @@ def get_state():
     running = _running()
     if not running:
         return _ok("get_state", running=False, mode=_state["mode"], emotion=None, speaking=False,
-                   action=None, moving=None, position=None, yaw=None)
+                   action=None, moving=None, position=None, yaw=None, expression_fading=False)
     attached = rig.is_attached("body")
     gesture = rig.gesture()
-    return _ok("get_state", running=True, mode=_state["mode"], emotion=_state["emotion"], speaking=False,
-               action=None if gesture is None else gesture["name"],
+    return _ok("get_state", running=True, mode=_state["mode"], emotion=_state["emotion"],
+               action=None if gesture is None else gesture["name"], speaking=speech.speaking(),
                moving=rig.moving(),
                position=list(_to_stage(rig.character().get_actor_location().x, rig.character().get_actor_location().y)),
-               yaw=_stage_yaw(),
+               yaw=_stage_yaw(), expression_fading=face.fading(),
                body={"driver": "rig" if attached else ("clip" if rig.clip() is not None else "none"),
                      "clip": None if attached else rig.clip(), "face_rig": rig.is_attached("face")})
 
@@ -173,8 +182,9 @@ def set_mode(mode):
 
 
 def set_emotion(label, intensity=1.0, fade_seconds=0.0):
-    """Switches the facial expression. The switch is a hard cut: intensity and fade_seconds are
-    accepted (and checked) but do not change anything yet."""
+    """Switches the facial expression. fade_seconds > 0 fades out to the neutral face, changes the
+    clip and fades back in (the blending itself takes 0.1 seconds each way). intensity is accepted
+    (and checked) but does not change anything yet."""
     if label not in EMOTIONS:
         return _err("set_emotion", "invalid_argument", "label must be one of {}".format(list(EMOTIONS)),
                     allowed=list(EMOTIONS))
@@ -185,39 +195,102 @@ def set_emotion(label, intensity=1.0, fade_seconds=0.0):
     if not _running():
         return _err("set_emotion", "not_running",
                     "the character only moves while Play or Simulate is running in the editor")
-    if rig.is_attached("face"):
-        rig.detach("face")  # the face rig freezes the expression clips; a preset takes the face back
-    face.emotion(label)
     previous, _state["emotion"] = _state["emotion"], label
     warnings = []
+    if speech.speaking():
+        warnings.append("applied when the speech ends: the face is busy moving the jaw")
+    else:
+        if rig.is_attached("face"):
+            rig.detach("face")  # the face rig freezes the expression clips; a preset takes the face back
+        face.emotion(label, fade_seconds)
     if previous != label:
         _event("emotion_changed", emotion=label)
-    if intensity != 1.0 or fade_seconds != 0.0:
-        warnings.append("intensity and fade_seconds were ignored: switching is a hard cut for now")
-    return _ok("set_emotion", emotion=label, intensity_applied=False, fade_applied=False, warnings=warnings)
+    if intensity != 1.0:
+        warnings.append("intensity was ignored: every expression plays at full strength for now")
+    return _ok("set_emotion", emotion=label, intensity_applied=intensity == 1.0, fade_applied=fade_seconds > 0.0,
+               warnings=warnings)
 
 
-# ------------------------------------------------------------------ speech (not built yet)
+# ------------------------------------------------------------------ speech output
+# Minimum viable version: the audio is collected until speak_end, then played from the character
+# while the jaw follows its loudness. See digital_human_speech.py for what is simplified.
+
+
+def _speech_error(command, error):
+    return _err(command, "invalid_argument" if isinstance(error, ValueError) else "internal_error",
+                "the audio could not be played: {}".format(error))
+
 
 def speak_start(sample_rate=16000, channels=1, encoding="pcm_s16le"):
-    if encoding not in SPEECH_ENCODINGS:
-        return _err("speak_start", "invalid_argument", "encoding must be one of {}".format(
-            list(SPEECH_ENCODINGS)), allowed=list(SPEECH_ENCODINGS))
-    return _err("speak_start", "not_implemented", "speech and lip sync are not built yet")
+    """Begins an utterance and states the format of the audio that will be sent with speak_audio."""
+    if not _running():
+        return _err("speak_start", "not_running",
+                    "the character only speaks while Play or Simulate is running in the editor")
+    if speech.speaking():
+        return _err("speak_start", "invalid_state", "the character is still speaking; wait for speech_finished")
+    try:
+        buffered = speech.start(sample_rate, channels, encoding)
+    except (ValueError, TypeError) as error:
+        return _speech_error("speak_start", error)
+    return _ok("speak_start", sample_rate=sample_rate, channels=channels, encoding=encoding, buffered=buffered)
 
 
-def speak_audio(audio_base64, sample_rate=16000, channels=1, encoding="pcm_s16le"):
-    return _err("speak_audio", "not_implemented", "speech and lip sync are not built yet")
+def speak_audio(audio_base64, **_):
+    """Appends a chunk of 16-bit PCM, base64 encoded. Returns how many seconds are buffered."""
+    if not isinstance(audio_base64, str):
+        return _err("speak_audio", "invalid_argument", "audio_base64 must be a string of base64 text")
+    try:
+        buffered = speech.feed(audio_base64)
+    except RuntimeError as error:
+        return _err("speak_audio", "invalid_state", str(error))
+    except ValueError as error:
+        return _speech_error("speak_audio", error)
+    return _ok("speak_audio", buffered=buffered)
 
 
 def speak_end():
-    return _err("speak_end", "not_implemented", "speech and lip sync are not built yet")
+    """Finishes the utterance: the character plays it and moves her jaw. Returns how long it takes."""
+    if not _running():
+        return _err("speak_end", "not_running",
+                    "the character only speaks while Play or Simulate is running in the editor")
+    try:
+        duration = speech.end()
+    except RuntimeError as error:
+        return _speech_error("speak_end", error)
+    except ValueError as error:
+        return _err("speak_end", "invalid_state", str(error))
+    return _ok("speak_end", duration=duration)
+
+
+def stop_speech():
+    """Cuts the utterance short and brings the expression back."""
+    if not _running():
+        return _err("stop_speech", "not_running",
+                    "the character only speaks while Play or Simulate is running in the editor")
+    stopped = speech.speaking()
+    speech.stop()
+    if stopped:
+        _event("speech_stopped")
+    if _state["emotion"] is not None:
+        face.emotion(_state["emotion"])
+    return _ok("stop_speech", stopped=stopped)
+
+
+def _on_speech_finished(duration):
+    _event("speech_finished", duration=duration)
+    if _state["emotion"] is not None:
+        face.emotion(_state["emotion"])  # the face was busy moving the jaw; bring the expression back
+
+
+speech.set_finished_callback(_on_speech_finished)
 
 
 # ------------------------------------------------------------------ body actions
 
 def _ensure_rig(part="body"):
     """Hands the part to its control rig; the body also goes into the relaxed stance."""
+    if rig.is_attached(part) and not rig.is_ready(part):
+        rig.detach(part)  # the control file was reloaded: start over from the rest pose
     if part == "body" and not rig.is_attached("body"):
         rig.attach("body")
         rig.stand("body")
@@ -239,10 +312,6 @@ def _on_action_finished(name):
 
 def _on_move_finished(success):
     _event("move_finished", success=success)
-
-
-rig._on_finished = _on_action_finished
-rig._on_move_finished = _on_move_finished
 
 
 def play_action(name, direction=None, speed=1.0, phases=None, **_):
@@ -269,7 +338,7 @@ def play_action(name, direction=None, speed=1.0, phases=None, **_):
     _cancel_action()
     _ensure_rig()
     try:
-        duration = rig.play_gesture(name, phases, speed)
+        duration = rig.play_gesture(name, phases, speed, _on_action_finished)
     except (KeyError, ValueError, TypeError, IndexError) as error:
         return _err("play_action", "invalid_argument", "the gesture could not be played: {}".format(error))
     return _ok("play_action", action=name, duration=duration)
@@ -296,7 +365,7 @@ def move_to(x, y, gait="walk"):
                     "the character only moves while Play or Simulate is running in the editor")
     _cancel_action()
     world_x, world_y = _to_world(x, y)
-    estimate = rig.walk_to(world_x, world_y, gait)
+    estimate = rig.walk_to(world_x, world_y, gait, on_finished=_on_move_finished)
     return _ok("move_to", target=[x, y], gait=gait, estimate=estimate)
 
 
@@ -340,7 +409,7 @@ def _turn(angle, command, **fields):
     _cancel_action()
     end_x, end_y = _to_world(math.cos(angle), math.sin(angle))
     start_x, start_y = _to_world(0.0, 0.0)
-    estimate = rig.turn_to(rig.yaw_towards(end_x - start_x, end_y - start_y))
+    estimate = rig.turn_to(rig.yaw_towards(end_x - start_x, end_y - start_y), on_finished=_on_move_finished)
     return _ok(command, yaw_deg=round(math.degrees(angle), 1), estimate=estimate, **fields)
 
 

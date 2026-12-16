@@ -43,14 +43,15 @@ def _running_world():
     return unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_game_world()
 
 
-def _face():
+def _face(warn=True):
     """The character's face component in the running world, or None with a message."""
     world = _running_world()
     if world is None:
-        unreal.EditorDialog.show_message(
-            "数字人表情",
-            "表情只有在“播放”或“模拟”运行时才会动。\n\n请先点编辑器工具栏的“播放”或“模拟”，再选表情。",
-            unreal.AppMsgType.OK, unreal.AppReturnType.OK)
+        if warn:
+            unreal.EditorDialog.show_message(
+                "数字人表情",
+                "表情只有在“播放”或“模拟”运行时才会动。\n\n请先点编辑器工具栏的“播放”或“模拟”，再选表情。",
+                unreal.AppMsgType.OK, unreal.AppReturnType.OK)
         return None
     if _cache["world"] != world:
         _cache["world"] = None
@@ -80,16 +81,65 @@ def _play(name, single_frame):
     component.set_animation(asset)
     component.set_position(0.0, False)
     component.play(True)
+    component.get_post_process_instance().set_editor_property(FACIAL_SWITCH, True)
     unreal.log("[DigitalHuman] expression: {}{}".format(name, " (pose)" if single_frame else ""))
 
 
-def emotion(name):
-    """Animated loop, about 10 seconds with blinks and small movements."""
+# The post-process AnimBP blends between "expression made from the curves" and the neutral face over
+# 0.1 seconds, following its own Blueprint variable "Eable Facial Animation" (the typo is Epic's).
+# That is what a fade uses: switch it off, change the clip, switch it on again.
+FACIAL_SWITCH = "Eable Facial Animation"
+FADE_BLEND = 0.1    # seconds; fixed in the AnimBP
+_fade = None        # {"name": expression to switch to, "left": seconds until then} while fading
+
+
+def emotion(name, fade_seconds=0.0):
+    """Animated loop, about 10 seconds with blinks and small movements.
+    fade_seconds > 0: the face goes neutral over 0.1 seconds, the clip changes, and the new expression
+    comes back over 0.1 seconds; a longer time just holds the neutral face in between."""
+    global _fade
+    component = _face(warn=False)
+    post = component.get_post_process_instance() if component is not None else None
+    if fade_seconds and fade_seconds > 0.0 and post is not None:
+        post.set_editor_property(FACIAL_SWITCH, False)
+        _fade = {"name": name, "left": max(fade_seconds * 0.5, FADE_BLEND)}
+        _ensure_ticking()
+        return
+    _fade = None
     _play(name, False)
+
+
+def fading():
+    """True while a fade is on its way."""
+    return _fade is not None
+
+
+def _ensure_ticking():
+    # The handle lives on the unreal module so that reloading this file does not register a second tick.
+    if getattr(unreal, "_digital_human_face_tick", None) is None:
+        unreal._digital_human_face_tick = unreal.register_slate_post_tick_callback(_tick)
+
+
+def _tick(delta):
+    global _fade
+    if _fade is None:
+        return
+    component = _face(warn=False)
+    post = component.get_post_process_instance() if component is not None else None
+    if post is None:
+        _fade = None
+        return
+    _fade["left"] -= delta
+    if _fade["left"] <= 0.0:
+        name, _fade = _fade["name"], None
+        _play(name, False)
+        post.set_editor_property(FACIAL_SWITCH, True)
 
 
 def pose(name):
     """Single-frame pose: stronger and easier to compare."""
+    global _fade
+    _fade = None
     _play(name, True)
 
 
@@ -134,6 +184,46 @@ def body(command, **arguments):
     else:
         text = "{}: {}".format(result["error"]["code"], result["error"]["message"])
     _show(text)
+
+
+def speak(text="你好，我是数字人，很高兴认识你。"):
+    """Says one sentence made with the Windows speech synthesizer, through the same three commands
+    a brain program uses (speak_start, speak_audio, speak_end)."""
+    import base64
+    import os
+    import subprocess
+    import tempfile
+    import wave
+    import digital_human_api as api
+    if _face(warn=False) is None:
+        _running_or_dialog("说话")
+        return
+    path = os.path.join(tempfile.gettempdir(), "digital_human_menu_speech.wav")
+    # A Chinese voice when Windows has one: the default voice may be English.
+    pick = ("try { $s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::NotSet, "
+            "[System.Speech.Synthesis.VoiceAge]::NotSet, 0, "
+            "[System.Globalization.CultureInfo]::GetCultureInfo('zh-CN')) } catch {}; ")
+    command = ("Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+               + pick
+               + "$s.SetOutputToWaveFile('{}'); $s.Speak('{}'); $s.Dispose()".format(path, text.replace("'", "''")))
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-Command", command], check=True, capture_output=True, timeout=60)
+        with wave.open(path, "rb") as audio:
+            rate, pcm = audio.getframerate(), audio.readframes(audio.getnframes())
+    except Exception as error:
+        _show("语音合成失败（需要 Windows 自带的语音合成）: {}".format(error)[:200])
+        return
+    results = [api.call("speak_start", sample_rate=rate, channels=1)]
+    for start in range(0, len(pcm), rate):
+        results.append(api.call("speak_audio", audio_base64=base64.b64encode(pcm[start:start + rate]).decode("ascii")))
+    results.append(api.call("speak_end"))
+    for result in results:
+        unreal.log("[DigitalHuman] " + api.report(result))
+    last = results[-1]
+    if last["ok"]:
+        _show("说话中，约 {} 秒（说完后发 speech_finished 事件）".format(last["duration"]))
+    else:
+        _show("{}: {}".format(last["error"]["code"], last["error"]["message"]))
 
 
 # ------------------------------------------------------------------ VR and mixed reality
@@ -316,8 +406,12 @@ def _fill(menu):
     menu.add_menu_entry("Body", _entry("BodyShake", "摇头", "c.body('play_action', name='shake_head')"))
     menu.add_menu_entry("Body", _entry("BodyWave", "挥手", "c.body('play_action', name='wave')"))
     menu.add_menu_entry("Body", _entry("BodyOffer", "伸手（准备握手）", "c.body('play_action', name='offer_hand')"))
+    menu.add_menu_entry("Body", _entry("BodyPoint", "用食指指向前方", "c.body('play_action', name='point')"))
     menu.add_menu_entry("Body", _entry("BodyWalk", "向前走一米（走路动画）", "c.body('move_to', x=100, y=0)"))
     menu.add_menu_entry("Body", _entry("BodyFace", "转回最初的朝向", "c.body('turn_to', yaw_deg=0)"))
+    menu.add_section("Speech", "说话（语音输出）")
+    menu.add_menu_entry("Speech", _entry("Speak", "说一句测试语音（下巴跟着动）", "c.speak()"))
+    menu.add_menu_entry("Speech", _entry("SpeakStop", "停止说话", "c.body('stop_speech')"))
     menu.add_section("VR", "VR 与混合现实")
     menu.add_menu_entry("VR", _entry("VRStatus", "头显状态", "c.vr_status()"))
     menu.add_menu_entry("VR", _entry("VRFloor", "追踪原点设为地面", "c.vr_floor()"))
