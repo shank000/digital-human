@@ -117,6 +117,25 @@ def anger():
     emotion("anger")
 
 
+# ------------------------------------------------------------------ body
+
+def body(command, **arguments):
+    """Runs one interface command from the menu, so the body can be tried by hand."""
+    import digital_human_api as api
+    result = api.call(command, **arguments)
+    unreal.log("[DigitalHuman] " + api.report(result))
+    if not result["ok"] and result["error"]["code"] == "not_running":
+        _running_or_dialog("身体动作")
+        return
+    if result["ok"]:
+        details = {k: v for k, v in result.items() if k not in ("ok", "command", "error", "warnings")}
+        text = " ".join("{} = {}".format(k, v) for k, v in sorted(details.items())) or "已完成"
+        text += "".join("\n" + warning for warning in result["warnings"])
+    else:
+        text = "{}: {}".format(result["error"]["code"], result["error"]["message"])
+    _show(text)
+
+
 # ------------------------------------------------------------------ VR and mixed reality
 
 STAGE_LABELS = ("SM_Floor", "SM_Backdrop", "BP_SkyAtmosphere")  # hidden while passthrough is on
@@ -291,6 +310,14 @@ def _fill(menu):
     menu.add_section("Poses", "单帧姿势（更夸张）")
     for name in ("happy", "sad", "fear", "surprise", "anger"):
         menu.add_menu_entry("Poses", _entry("Pose_" + name, LABELS[name], "c.pose('{}')".format(name)))
+    menu.add_section("Body", "身体（骨骼控制）")
+    menu.add_menu_entry("Body", _entry("BodyStand", "站到自然站姿", "c.body('stand')"))
+    menu.add_menu_entry("Body", _entry("BodyNod", "点头", "c.body('play_action', name='nod')"))
+    menu.add_menu_entry("Body", _entry("BodyShake", "摇头", "c.body('play_action', name='shake_head')"))
+    menu.add_menu_entry("Body", _entry("BodyWave", "挥手", "c.body('play_action', name='wave')"))
+    menu.add_menu_entry("Body", _entry("BodyOffer", "伸手（准备握手）", "c.body('play_action', name='offer_hand')"))
+    menu.add_menu_entry("Body", _entry("BodyWalk", "向前走一米（走路动画）", "c.body('move_to', x=100, y=0)"))
+    menu.add_menu_entry("Body", _entry("BodyFace", "转回最初的朝向", "c.body('turn_to', yaw_deg=0)"))
     menu.add_section("VR", "VR 与混合现实")
     menu.add_menu_entry("VR", _entry("VRStatus", "头显状态", "c.vr_status()"))
     menu.add_menu_entry("VR", _entry("VRFloor", "追踪原点设为地面", "c.vr_floor()"))
