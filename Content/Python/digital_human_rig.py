@@ -657,9 +657,16 @@ def _enter_phase(comp):
     # A phase starts from where the body is now (how the previous phase left it) and has to end in the
     # pose the operations describe, which is always worked out from the stance.
     _action["from"] = {name: _q(comp.get_control_transform(name, SPACE.LOCAL_SPACE).rotation) for name in snapshot}
-    _action["to"] = dict(_action["from"])
-    _action["to"].update(_apply_globals(comp, ops, snapshot))
-    _action["to"].update(_set_locals(comp, ops, snapshot))
+    if ops:
+        _action["to"] = dict(_action["from"])
+        _action["to"].update(_apply_globals(comp, ops, snapshot))
+        _action["to"].update(_set_locals(comp, ops, snapshot))
+    else:
+        # Every named gesture ends with an empty phase such as (0.5, {}), meaning
+        # "return to the pose this gesture started from" (the relaxed stance in
+        # normal use).  Starting from `from` here used to hold the previous pose
+        # forever: after a wave the arm stayed raised even though action=null.
+        _action["to"] = {name: snapshot[name][0] for name in snapshot}
     for name in _action["from"]:  # back to where this phase starts until the frames move it on
         transform = comp.get_control_transform(name, SPACE.LOCAL_SPACE)
         transform.rotation = unreal.Quat(*_action["from"][name])
